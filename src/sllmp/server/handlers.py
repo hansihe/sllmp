@@ -8,7 +8,7 @@ from starlette.requests import Request
 from opentelemetry import trace
 
 from ..pipeline import create_request_context, execute_pipeline
-from ..context import NCompletionParams, RequestContext
+from ..context import NCompletionParams
 from ..error import (
     AuthenticationError,
     ProviderBadRequestError,
@@ -130,36 +130,6 @@ async def chat_completions_handler(request: Request, add_middleware):
             # Handle streaming requests through pipeline
             async def stream_generator():
                 async for item in execute_pipeline(ctx):
-                    # Check if this is a RequestContext (final result)
-                    if isinstance(item, RequestContext):
-                        # Check if pipeline resulted in error
-                        if item.has_error:
-                            error = item.error
-                            assert error is not None
-
-                            # Set error status on span
-                            span.set_attribute("error", True)
-                            span.set_attribute("error.type", type(error).__name__)
-                            span.set_attribute("error.message", str(error))
-                            span.record_exception(error)
-
-                            # Send error as SSE chunk and terminate
-                            error_chunk = {"error": error.to_dict()["error"]}
-                            yield f"data: {json.dumps(error_chunk)}\n\n"
-                            yield "data: [DONE]\n\n"
-                            return
-                        # If no error but final context, we're done (success)
-                        span.set_attribute("success", True)
-                        if item.response:
-                            span.set_attribute(
-                                "response.finish_reason",
-                                getattr(item.response, "choices", [{}])[0].get(
-                                    "finish_reason", "unknown"
-                                ),
-                            )
-                        yield "data: [DONE]\n\n"
-                        return
-
                     # This is a ChatCompletionChunk or error chunk dict
                     # Convert to dict if it's a ChatCompletionChunk object
                     if hasattr(item, "model_dump"):
@@ -171,6 +141,18 @@ async def chat_completions_handler(request: Request, add_middleware):
                         chunk_dict = json.loads(json.dumps(item, default=str))
 
                     yield f"data: {json.dumps(chunk_dict)}\n\n"
+                if ctx.has_error:
+                    error = ctx.error
+                    assert error is not None
+                    span.set_attribute("error", True)
+                    span.set_attribute("error.type", type(error).__name__)
+                    span.set_attribute("error.message", str(error))
+                    span.record_exception(error)
+                    error_chunk = {"error": error.to_dict()["error"]}
+                    yield f"data: {json.dumps(error_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                span.set_attribute("success", True)
                 if ctx.response_metadata:
                     metadata_event = {"sllmp_metadata": ctx.response_metadata}
                     yield f"data: {json.dumps(metadata_event)}\n\n"

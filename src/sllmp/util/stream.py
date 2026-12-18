@@ -136,8 +136,6 @@ class DeltaCollector:
             A Choice object equivalent to what would be returned in non-streaming response
         """
 
-        assert self.role == "assistant"
-
         message = ChatCompletionMessage(
             role="assistant", content=self.get_content() or None
         )
@@ -146,9 +144,10 @@ class DeltaCollector:
         if self.tool_calls:
             message.tool_calls = self.get_tool_calls()
 
-        assert self.finish_reason is not None
-
-        return Choice(index=index, message=message, finish_reason=self.finish_reason)
+        # A stream cut short carries no finish reason.
+        return Choice(
+            index=index, message=message, finish_reason=self.finish_reason or "length"
+        )
 
 
 class MultiChoiceDeltaCollector:

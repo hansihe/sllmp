@@ -104,6 +104,11 @@ def retry_middleware(
         error = ctx.error
         assert error is not None
 
+        if ctx.is_streaming and ctx.chunk_count > 0:
+            if retry_state.log_retries:
+                _log_non_retryable_error(ctx, error, retry_state.attempts + 1)
+            return
+
         # Check if this error type is retryable
         if not _is_retryable_error(error, retry_state.retryable_errors):
             if retry_state.log_retries:

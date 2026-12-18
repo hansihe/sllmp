@@ -25,6 +25,7 @@ from any_llm.exceptions import (
 from typing import AsyncIterator
 
 from sllmp.util.signal import SignalExecutionResult
+from sllmp.util.stream import MultiChoiceDeltaCollector
 
 logger = logging.getLogger(__name__)
 
@@ -379,12 +380,20 @@ async def _execute_llm_call_streaming(
     # Resolve provider information (including custom provider config)
     meta_kws, resolved = _resolve_meta_kws(ctx)
 
+    client_stream_options = ctx.request.stream_options or {}
+    client_wants_usage = bool(client_stream_options.get("include_usage"))
+    collector = MultiChoiceDeltaCollector()
+    ctx.stream_collector = collector
+    last_chunk: ChatCompletionChunk | None = None
+    usage = None
+
     try:
         # Call any_llm.acompletion with streaming enabled
         completion_stream = await any_llm.acompletion(
             model=resolved.full_model_id,  # Use resolved model_id (maps custom provider to underlying)
             messages=ctx.request.messages,  # type: ignore
             stream=True,
+            stream_options={**client_stream_options, "include_usage": True},
             **meta_kws,
             **{
                 k: v
@@ -395,6 +404,7 @@ async def _execute_llm_call_streaming(
                     "messages",
                     "metadata",
                     "stream",
+                    "stream_options",
                     "prompt_id",
                     "prompt_variables",
                 ]
@@ -402,11 +412,18 @@ async def _execute_llm_call_streaming(
         )
         completion_stream = cast(AsyncIterator[ChatCompletionChunk], completion_stream)
 
-        # TODO stream handlers
-
-        # Yield chunks from the any_llm stream
         async for chunk in completion_stream:
+            last_chunk = chunk
+            collector.accumulate_all(chunk.choices)
+            if chunk.usage is not None:
+                usage = chunk.usage
+                if not chunk.choices and not client_wants_usage:
+                    continue
+            ctx.chunk_count += 1
             yield chunk
+
+        if last_chunk is not None:
+            ctx.set_response(_assemble_streamed_response(last_chunk, collector, usage))
 
     except Exception as e:
         # Classify and set pipeline error in context for streaming
@@ -425,6 +442,25 @@ async def _execute_llm_call_streaming(
         # For streaming, don't raise - let the pipeline continue to yield final context
     finally:
         await ctx.pipeline.llm_call.execute_post(ctx)
+
+
+def _assemble_streamed_response(
+    last_chunk: ChatCompletionChunk,
+    collector: MultiChoiceDeltaCollector,
+    usage: Any,
+) -> ChatCompletion:
+    choices = [
+        collector.collectors[index].to_choice(index)
+        for index in sorted(collector.get_choice_indices())
+    ]
+    return ChatCompletion(
+        id=last_chunk.id,
+        object="chat.completion",
+        created=last_chunk.created,
+        model=last_chunk.model,
+        choices=choices,
+        usage=usage,
+    )
 
 
 async def _execute_llm_call(ctx: RequestContext):
